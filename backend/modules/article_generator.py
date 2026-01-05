@@ -159,8 +159,14 @@ class ArticleGenerator:
             )
         
         # 6. 保存文件
-        output_dir = get_output_dir(slugify(topic), "article")
-        article_path = output_dir / f"{metadata.slug}.md"
+        slug = slugify(topic)
+        if task_id:
+             # task_id[:8] may be enough, but full is safer for unique
+             slug = f"{slug}_{task_id}"
+             
+        output_dir = get_output_dir(slug, "article")
+        # 统一使用 article.md 以避免中文路径问题
+        article_path = output_dir / "article.md"
         
         with open(article_path, "w", encoding="utf-8") as f:
             f.write(final_content)

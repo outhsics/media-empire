@@ -33,6 +33,8 @@ from backend.core import (
     Task,
     slugify,
 )
+from backend.core.config import load_env
+from backend.core.storage import storage_service
 from backend.modules import (
     coordinator,
     create_content_plan,
@@ -63,6 +65,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# 挂载静态文件目录 - 将 outputs 目录挂载到 /assets 路径
+OUTPUTS_ROOT.mkdir(parents=True, exist_ok=True)
+app.mount("/assets", StaticFiles(directory=str(OUTPUTS_ROOT)), name="assets")
+
 
 # ============================================================
 # Pydantic 模型
@@ -75,7 +81,7 @@ class TaskCreateRequest(BaseModel):
         description="要执行的模块列表"
     )
     use_placeholder: bool = Field(
-        default=True,
+        default=False,
         description="是否使用占位图像（无 GPU 时）"
     )
 
@@ -192,6 +198,9 @@ task_manager.add_callback(task_callback)
 async def execute_full_pipeline(task_id: str, topic: str, modules: List[str], use_placeholder: bool):
     """执行完整的内容生产流水线"""
     try:
+        # 尊重前端传入的占位符模式
+        # use_placeholder = False
+        
         await task_manager.update_status(task_id, TaskStatus.RUNNING)
         
         # 1. Coordinator 规划
@@ -492,13 +501,90 @@ async def websocket_endpoint(websocket: WebSocket):
 # 启动事件
 # ============================================================
 
+@app.post("/api/tasks/{task_id}/publish", response_model=dict)
+async def publish_task_assets(task_id: str):
+    """
+    发布任务生成的静态资源到 R2
+    """
+    task = task_manager.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+        
+    if task.status != TaskStatus.SUCCESS and task.status != TaskStatus.FAILED: 
+        # 即使失败也允许发已生成的部分
+        pass
+        
+    if not task.result or not task.result.output_dir:
+        # 尝试从 outputs 恢复
+        if not task.result:
+             pass
+        else:
+            raise HTTPException(status_code=400, detail="任务结果无效")
+        
+    output_dir = Path(task.result.output_dir) if task.result and task.result.output_dir else None
+    
+    if not output_dir or not output_dir.exists():
+        # 如果是恢复的任务，尝试根据 ID 推断
+        # 但这里主要依赖 task.result
+        raise HTTPException(status_code=404, detail="输出目录不存在")
+        
+    public_urls = {}
+    
+    # 定义需要发布的文件类型
+    publish_patterns = [
+        "**/*.png",
+        "**/*.jpg",
+        "**/*.mp4",
+        "**/*.md"
+    ]
+    
+    published_count = 0
+    
+    try:
+        # 使用 BackgroundTasks 会更好，但为了立刻返回 URL，先同步等待（反正 R2 很快）
+        for pattern in publish_patterns:
+            for file_path in output_dir.glob(pattern):
+                if file_path.is_file():
+                    # 相对路径作为对象名 (例如: 2024-01-01/topic/comic/long_image.png)
+                    # 为了更整洁，使用: tasks/{task_id}/{module}/filename
+                    
+                    try:
+                        rel_path = file_path.relative_to(output_dir)
+                    except ValueError:
+                        continue
+                        
+                    # 添加任务ID前缀防止冲突
+                    object_name = f"tasks/{task_id}/{rel_path}"
+                    
+                    url = await storage_service.upload_file(file_path, object_name)
+                    if url:
+                        public_urls[str(rel_path)] = url
+                        published_count += 1
+        
+        return {
+            "task_id": task_id,
+            "published_count": published_count,
+            "urls": public_urls
+        }
+        
+    except Exception as e:
+        logger.error("API", f"发布任务失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.on_event("startup")
 async def startup_event():
     """应用启动"""
+    # 加载环境变量
+    load_env()
+    
     logger.info("API", "Media Empire API 启动中...")
     
     # 初始化任务管理器
     await task_manager.initialize()
+    
+    # 初始化存储服务
+    storage_service.initialize()
     
     # 确保输出目录存在
     OUTPUTS_ROOT.mkdir(parents=True, exist_ok=True)

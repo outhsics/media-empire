@@ -27,6 +27,7 @@ import io
 
 import sys
 sys.path.insert(0, str(__file__).rsplit('/', 2)[0])
+from backend.modules.video_cloud import video_cloud_client
 
 from core import (
     logger,
@@ -155,6 +156,95 @@ class FishSpeechTTS(TTSEngineBase):
         # 这里生成占位音频
         
         return output_path
+
+
+# ============================================================
+# Edge TTS 引擎（推荐 - 免费且效果好）
+# ============================================================
+class EdgeTTS(TTSEngineBase):
+    """
+    Edge TTS 引擎 - 使用微软 Edge 语音服务
+    支持高质量中文语音合成，完全免费
+    """
+    
+    # 推荐的中文声音
+    VOICES = {
+        "female": "zh-CN-XiaoxiaoNeural",    # 女声 - 活泼
+        "female_calm": "zh-CN-XiaomoNeural", # 女声 - 沉稳
+        "male": "zh-CN-YunxiNeural",         # 男声 - 年轻
+        "male_news": "zh-CN-YunjianNeural",  # 男声 - 新闻播报风格
+    }
+    
+    def __init__(self, voice: str = "female"):
+        """
+        Args:
+            voice: 声音类型 (female, female_calm, male, male_news)
+        """
+        self._voice = self.VOICES.get(voice, self.VOICES["female"])
+    
+    @retry_on_failure(max_retries=3, delay=1.0, module="EdgeTTS")
+    async def synthesize(
+        self,
+        text: str,
+        output_path: Path,
+        duration: float = None  # Edge TTS 自动控制时长
+    ) -> Path:
+        """
+        合成语音
+        
+        Args:
+            text: 要合成的文本
+            output_path: 输出文件路径 (.mp3 或 .wav)
+            duration: 忽略，Edge TTS 自动控制
+            
+        Returns:
+            音频文件路径
+        """
+        import edge_tts
+        
+        logger.info("EdgeTTS", f"合成语音: {text[:30]}...")
+        
+        # 确保输出为 mp3（edge-tts 原生格式）
+        mp3_path = output_path.with_suffix('.mp3')
+        
+        try:
+            # 创建通讯实例并合成
+            communicate = edge_tts.Communicate(text, self._voice)
+            await communicate.save(str(mp3_path))
+            
+            # 如果需要 wav 格式，转换
+            if output_path.suffix.lower() == '.wav':
+                await self._convert_to_wav(mp3_path, output_path)
+                mp3_path.unlink(missing_ok=True)
+                logger.debug("EdgeTTS", f"语音合成完成: {output_path}")
+                return output_path
+            else:
+                logger.debug("EdgeTTS", f"语音合成完成: {mp3_path}")
+                return mp3_path
+                
+        except Exception as e:
+            logger.error("EdgeTTS", f"语音合成失败: {e}")
+            raise
+    
+    async def _convert_to_wav(self, mp3_path: Path, wav_path: Path):
+        """将 MP3 转换为 WAV"""
+        import subprocess
+        
+        cmd = [
+            'ffmpeg', '-y',
+            '-i', str(mp3_path),
+            '-acodec', 'pcm_s16le',
+            '-ar', '44100',
+            '-ac', '1',
+            str(wav_path)
+        ]
+        
+        process = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL
+        )
+        await process.wait()
 
 
 # ============================================================
@@ -326,34 +416,39 @@ class VideoSynthesizer:
         frames = int(duration * fps)
         
         if effect == "zoom_in":
-            # 缩放进入效果
+            # 缩放进入效果 - 中心放大，更具动感
+            # z=min(zoom+0.0015,1.3): 放大到 1.3 倍
+            # d=DURATION*25: 持续时间
+            # s=WxH: 输出尺寸
             filter_complex = (
-                f"scale=8000:-1,"
-                f"zoompan=z='min(zoom+0.001,1.5)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"zoompan=z='min(zoom+0.0015,1.3)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
                 f"d={frames}:s={w}x{h}:fps={fps}"
             )
         elif effect == "zoom_out":
-            # 缩放退出效果
+            # 缩放退出效果 - 初始化放大然后缩小
             filter_complex = (
-                f"scale=8000:-1,"
-                f"zoompan=z='if(lte(zoom,1.0),1.5,max(1.001,zoom-0.001))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"zoompan=z='if(lte(zoom,1.0),1.3,max(1.001,zoom-0.0015))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
                 f"d={frames}:s={w}x{h}:fps={fps}"
             )
         elif effect == "pan_left":
-            # 向左平移
+            # 向左平移 - 模拟摇摄
+            # 预先放大图像到 1.2 倍，然后从左向右移动视窗
             filter_complex = (
-                f"scale=-1:{h*2},"
-                f"crop={w}:{h}:'(iw-{w})*t/{duration}':0"
+                f"zoompan=z=1.2:x='if(lte(on,0),0,min(x+1,iw-iw/zoom))':y='ih/2-(ih/zoom/2)':"
+                f"d={frames}:s={w}x{h}:fps={fps}"
             )
         elif effect == "pan_right":
             # 向右平移
             filter_complex = (
-                f"scale=-1:{h*2},"
-                f"crop={w}:{h}:'(iw-{w})*(1-t/{duration})':0"
+                f"zoompan=z=1.2:x='if(lte(on,0),iw-iw/zoom,max(x-1,0))':y='ih/2-(ih/zoom/2)':"
+                f"d={frames}:s={w}x{h}:fps={fps}"
             )
         else:
-            # 默认静态
-            filter_complex = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+            # 缓慢移动 - 默认效果
+            filter_complex = (
+                f"zoompan=z='min(zoom+0.0005,1.1)':x='iw/2-(iw/zoom/2)+x':y='ih/2-(ih/zoom/2)':"
+                f"d={frames}:s={w}x{h}:fps={fps}"
+            )
         
         cmd = [
             'ffmpeg', '-y',
@@ -379,7 +474,8 @@ class VideoSynthesizer:
         self,
         video_path: Path,
         audio_path: Path,
-        output_path: Path
+        output_path: Path,
+        loop_video: bool = False
     ) -> Path:
         """
         为视频添加音频
@@ -388,21 +484,27 @@ class VideoSynthesizer:
             video_path: 输入视频
             audio_path: 音频文件
             output_path: 输出路径
+            loop_video: 是否循环视频以匹配音频长度
             
         Returns:
             输出视频路径
         """
-        logger.debug("VideoSynthesizer", "添加音频到视频")
+        logger.debug("VideoSynthesizer", f"添加音频到视频 (loop={loop_video})")
         
-        cmd = [
-            'ffmpeg', '-y',
+        cmd = ['ffmpeg', '-y']
+        
+        if loop_video:
+            # -stream_loop -1 表示无限循环，配合 -shortest 会在音频结束时停止
+            cmd.extend(['-stream_loop', '-1'])
+            
+        cmd.extend([
             '-i', str(video_path),
             '-i', str(audio_path),
-            '-c:v', 'copy',
+            '-c:v', 'copy',  # 如果是循环，可能需要重新编码？stream_loop通常可以copy如果格式支持
             '-c:a', self.config.audio_codec,
             '-shortest',
             str(output_path)
-        ]
+        ])
         
         try:
             subprocess.run(cmd, check=True, capture_output=True)
@@ -542,17 +644,24 @@ class VideoGenerator:
     3. 合成最终视频
     """
     
-    def __init__(self, use_placeholder: bool = True):
+    def __init__(self, use_placeholder: bool = True, tts_engine: str = "edge"):
         """
         Args:
-            use_placeholder: 是否使用占位实现
+            use_placeholder: 是否使用占位实现（图像等）
+            tts_engine: TTS 引擎类型 ("edge", "fish", "placeholder")
         """
         self._use_placeholder = use_placeholder
         
-        if use_placeholder:
-            self._tts = PlaceholderTTS()
-        else:
+        # 选择 TTS 引擎
+        if tts_engine == "edge":
+            self._tts = EdgeTTS(voice="female")  # 默认女声
+            logger.info("VideoGenerator", "使用 Edge TTS 语音合成")
+        elif tts_engine == "fish":
             self._tts = FishSpeechTTS()
+            logger.info("VideoGenerator", "使用 Fish Speech 语音合成")
+        else:
+            self._tts = PlaceholderTTS()
+            logger.info("VideoGenerator", "使用占位 TTS（静音）")
         
         self._liveportrait = LivePortraitEngine()
         self._synthesizer = VideoSynthesizer()
@@ -565,7 +674,7 @@ class VideoGenerator:
         task_id: Optional[str] = None
     ) -> Path:
         """
-        生成动态漫视频
+        生成动态漫视频 (集成 I2V)
         
         Args:
             plan: Coordinator 输出
@@ -581,7 +690,10 @@ class VideoGenerator:
         logger.info("VideoGenerator", f"开始生成视频: {topic}")
         
         # 输出目录
-        output_dir = get_output_dir(slugify(topic), "video")
+        slug = slugify(topic)
+        if task_id:
+             slug = f"{slug}_{task_id}"
+        output_dir = get_output_dir(slug, "video")
         temp_dir = output_dir / "temp"
         temp_dir.mkdir(exist_ok=True)
         
@@ -589,22 +701,50 @@ class VideoGenerator:
         subtitles: List[Tuple[float, float, str]] = []
         current_time = 0.0
         
-        total_steps = len(video_plan.segments) * 2 + 2  # TTS + 视频 + 合成 + 字幕
+        # 估算步骤: I2V + TTS + 合成 + 拼接 + 字幕
+        total_steps = len(video_plan.segments) * 3 + 2
         step = 0
         
-        # 1. 为每个片段生成音频和视频
+        # 1. 提交所有视频生成任务 (并发)
+        logger.info("VideoGenerator", "开始并发提交 I2V 任务...")
+        i2v_tasks = []
         for i, segment in enumerate(video_plan.segments):
-            # 确保有对应的图像
             panel_idx = min(segment.panel_index, len(panel_images) - 1)
             image_path = panel_images[panel_idx]
+            
+            # 增强 Prompt
+            i2v_prompt = f"cinematic camera movement, high quality, {segment.description}"
+            
+            i2v_tasks.append(
+                video_cloud_client.generate_i2v(
+                    image_path=str(image_path),
+                    prompt=i2v_prompt,
+                    output_path=temp_dir / f"i2v_{i}.mp4"
+                )
+            )
+            
+        # 异步等待视频结果 (不阻塞后续 TTS)
+        # 但我们需要视频结果才能进行合成，所以这里与其分开不如 await
+        if task_id:
+            await task_manager.update_progress(task_id, "video", 5, 100, "正在生成商业级视频 (Aliyun Wanx)...")
+            
+        i2v_results = await asyncio.gather(*i2v_tasks, return_exceptions=True)
+        
+        # 2. 生成音频并合成
+        for i, segment in enumerate(video_plan.segments):
+            # 获取对应的 I2V 结果
+            i2v_path = i2v_results[i]
+            # 兼容 Path 对象或字符串路径
+            is_i2v_success = False
+            if i2v_path and os.path.exists(i2v_path):
+                is_i2v_success = True
+                i2v_path = Path(i2v_path)
             
             # TTS 合成
             step += 1
             if task_id:
-                await task_manager.update_progress(
-                    task_id, "video", step, total_steps,
-                    f"正在合成第 {i + 1} 段语音..."
-                )
+                status_msg = f"正在处理第 {i + 1} 段: {'I2V视频' if is_i2v_success else 'KenBurns特效'} + TTS"
+                await task_manager.update_progress(task_id, "video", step, total_steps, status_msg)
             
             audio_path = temp_dir / f"audio_{i}.wav"
             await self._tts.synthesize(segment.text, audio_path, segment.duration_hint)
@@ -614,72 +754,69 @@ class VideoGenerator:
             if duration == 0:
                 duration = segment.duration_hint
             
-            # 创建视频片段
-            step += 1
-            if task_id:
-                await task_manager.update_progress(
-                    task_id, "video", step, total_steps,
-                    f"正在生成第 {i + 1} 段视频..."
+            video_segment_path = temp_dir / f"video_segment_{i}.mp4"
+            loop_video = False
+            
+            if is_i2v_success:
+                # 使用 I2V 视频 (通常较短，需要循环)
+                source_video = i2v_path
+                loop_video = True
+            else:
+                # 回退到 Ken Burns
+                logger.warning("VideoGenerator", f"第 {i} 段 I2V 失败，使用 Ken Burns")
+                
+                panel_idx = min(segment.panel_index, len(panel_images) - 1)
+                image_path = panel_images[panel_idx]
+                
+                effects = ["zoom_in", "zoom_out", "pan_left", "pan_right"]
+                effect = effects[i % len(effects)]
+                
+                kb_video_path = temp_dir / f"kb_{i}.mp4"
+                self._synthesizer.create_ken_burns_video(
+                    image_path, duration, kb_video_path, effect
                 )
+                source_video = kb_video_path
+                loop_video = False # Ken Burns 已经按 duration 生成了
             
-            # 选择动画效果
-            effects = ["zoom_in", "zoom_out", "pan_left", "pan_right"]
-            effect = effects[i % len(effects)]
-            
-            # 创建 Ken Burns 视频
-            video_path = temp_dir / f"video_{i}.mp4"
-            self._synthesizer.create_ken_burns_video(
-                image_path, duration, video_path, effect
-            )
-            
-            # 添加音频
-            video_with_audio = temp_dir / f"video_audio_{i}.mp4"
+            # 合成音视频
+            final_segment = temp_dir / f"final_seg_{i}.mp4"
             self._synthesizer.add_audio_to_video(
-                video_path, audio_path, video_with_audio
+                source_video, audio_path, final_segment, loop_video=loop_video
             )
             
-            segment_videos.append(video_with_audio)
+            segment_videos.append(final_segment)
             
             # 记录字幕
             subtitles.append((current_time, current_time + duration, segment.text))
             current_time += duration
         
-        # 2. 拼接所有片段
+        # 3. 拼接所有片段
         step += 1
-        if task_id:
-            await task_manager.update_progress(
-                task_id, "video", step, total_steps,
-                "正在拼接视频片段..."
-            )
-        
         concat_video = temp_dir / "concat.mp4"
         self._synthesizer.concat_videos(segment_videos, concat_video)
         
-        # 3. 添加字幕
+        # 4. 添加字幕
         step += 1
-        if task_id:
-            await task_manager.update_progress(
-                task_id, "video", step, total_steps,
-                "正在添加字幕..."
-            )
-        
         final_video = output_dir / "video_final.mp4"
         self._synthesizer.add_subtitles(concat_video, subtitles, final_video)
         
         # 清理临时文件
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        # shutil.rmtree(temp_dir, ignore_errors=True) # 调试期间可保留
         
         # 创建 manifest
+        from backend.core.utils import create_manifest
         create_manifest(output_dir, {
             "module": "video",
             "topic": topic,
             "duration_seconds": current_time,
             "segment_count": len(video_plan.segments),
-            "resolution": f"{GENERATION.video_width}x{GENERATION.video_height}",
+            "resolution": f"{self._synthesizer.config.width}x{self._synthesizer.config.height}",
             "files": {
                 "video": str(final_video)
             }
         })
+        
+        return final_video
         
         logger.info("VideoGenerator", f"视频生成完成: {final_video}")
         
@@ -699,15 +836,15 @@ class VideoGenerator:
 # ============================================================
 # 全局实例
 # ============================================================
-video_generator = VideoGenerator(use_placeholder=True)
+video_generator = VideoGenerator(use_placeholder=True, tts_engine="edge")
 
 
-def get_video_generator(use_placeholder: bool = None) -> VideoGenerator:
+def get_video_generator(use_placeholder: bool = None, tts_engine: str = "edge") -> VideoGenerator:
     """获取视频生成器实例"""
     global video_generator
     
-    if use_placeholder is not None:
-        video_generator = VideoGenerator(use_placeholder=use_placeholder)
+    if use_placeholder is not None or tts_engine:
+        video_generator = VideoGenerator(use_placeholder=use_placeholder or True, tts_engine=tts_engine)
     
     return video_generator
 
@@ -719,8 +856,9 @@ async def generate_video(
     plan: CoordinatorOutput,
     panel_images: List[Path],
     task_id: Optional[str] = None,
-    use_placeholder: bool = True
+    use_placeholder: bool = True,
+    tts_engine: str = "edge"
 ) -> Path:
     """生成动态漫视频"""
-    generator = get_video_generator(use_placeholder)
+    generator = get_video_generator(use_placeholder, tts_engine)
     return await generator.generate(plan, panel_images, task_id)

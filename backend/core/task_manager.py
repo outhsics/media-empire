@@ -12,7 +12,7 @@ from enum import Enum
 import json
 from pathlib import Path
 
-from .config import OUTPUTS_ROOT, API
+from .config import OUTPUTS_ROOT, API, slugify
 from .logger import logger
 
 
@@ -156,6 +156,75 @@ class TaskManager:
         """异步初始化"""
         if self._task_queue is None:
             self._task_queue = asyncio.Queue()
+            # 恢复历史任务
+            await self._restore_from_outputs()
+            
+    async def _restore_from_outputs(self):
+        """从输出目录恢复历史任务"""
+        try:
+            if not OUTPUTS_ROOT.exists():
+                return
+                
+            logger.info("TaskManager", "正在从 outputs 目录恢复历史任务...")
+            count = 0
+            
+            # 遍历日期目录
+            for date_dir in sorted(OUTPUTS_ROOT.iterdir()):
+                if not date_dir.is_dir():
+                    continue
+                    
+                # 遍历话题目录
+                for topic_dir in date_dir.iterdir():
+                    if not topic_dir.is_dir():
+                        continue
+                        
+                    # 检查是否有 manifest.json 或 metadata
+                    # 这里我们需要构建一个 Task 对象
+                    # 由于没有完整的任务元数据文件，我们只能根据目录结构重建一个近似的任务
+                    
+                    # 检查是否已有模块输出
+                    modules = []
+                    for m in [TaskModule.ARTICLE, TaskModule.COMIC, TaskModule.VIDEO]:
+                        if (topic_dir / m.value).exists():
+                            modules.append(m.value)
+                            
+                    if not modules:
+                        continue
+                        
+                    # 创建恢复的任务
+                    # 使用目录名作为 ID 的一部分，确保唯一性但不冲突
+                    topic = topic_dir.name
+                    task_id = f"restored_{slugify(topic)[:8]}"
+                    
+                    # 可以在这里查找是否有 task.json (如果之前保存过)
+                    # 暂时简单重建
+                    
+                    if task_id in self._tasks:
+                        continue
+
+                    task = Task(
+                        id=task_id,
+                        topic=topic,
+                        module=TaskModule.FULL_PIPELINE,
+                        status=TaskStatus.SUCCESS, # 假设存在的即为成功
+                        created_at=datetime.fromtimestamp(topic_dir.stat().st_ctime),
+                        completed_at=datetime.fromtimestamp(topic_dir.stat().st_mtime),
+                        config={"modules": modules},
+                        result=TaskResult(
+                            success=True,
+                            output_dir=str(topic_dir),
+                            files=[], # 暂不列出所有文件
+                            metadata={"restored": True}
+                        )
+                    )
+                    
+                    self._tasks[task_id] = task
+                    count += 1
+            
+            logger.info("TaskManager", f"已恢复 {count} 个历史任务")
+            
+        except Exception as e:
+            logger.error("TaskManager", f"恢复历史任务失败: {e}")
     
     # ========== 任务创建 ==========
     

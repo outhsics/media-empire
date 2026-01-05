@@ -209,7 +209,77 @@ class FluxImageGenerator(ImageGeneratorBase):
             logger.error("FluxGenerator", f"图像生成失败: {e}")
             raise
 
-
+# ============================================================
+# SiliconFlow API 图像生成器
+# ============================================================
+class SiliconFlowGenerator(ImageGeneratorBase):
+    """
+    SiliconFlow Flux API 图像生成器
+    无需本地 GPU，通过 API 生成高质量图片
+    """
+    
+    def __init__(self):
+        self._api_key = None
+        self._base_url = "https://api.siliconflow.cn/v1"
+        self._model = "black-forest-labs/FLUX.1-schnell" # 免费模型
+    
+    async def generate(
+        self,
+        prompt: str,
+        width: int = GENERATION.comic_panel_width,
+        height: int = GENERATION.comic_panel_height,
+        **kwargs
+    ) -> Image.Image:
+        """调用 SiliconFlow API 生成图像"""
+        import os
+        import aiohttp
+        
+        self._api_key = os.environ.get("SILICONFLOW_API_KEY") or os.environ.get("DEEPSEEK_API_KEY")
+        if not self._api_key:
+            raise ValueError("未配置 SiliconFlow API Key")
+            
+        logger.info("SiliconFlowGenerator", f"调用 API 生成图像: {prompt[:30]}...")
+        
+        url = f"{self._base_url}/images/generations"
+        
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json"
+        }
+        
+        payload = {
+            "model": self._model,
+            "prompt": prompt,
+            "image_size": f"{width}x{height}",
+            "batch_size": 1,
+            "num_inference_steps": 4, # Schnell 模型只需很少步数
+            "seed": kwargs.get("seed", 42)
+        }
+        
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, json=payload, headers=headers) as response:
+                    if response.status != 200:
+                        error_text = await response.text()
+                        raise RuntimeError(f"API 请求失败: {response.status} - {error_text}")
+                    
+                    data = await response.json()
+                    image_url = data["data"][0]["url"]
+                    
+                    # 下载图片
+                    async with session.get(image_url) as img_res:
+                        if img_res.status != 200:
+                            raise RuntimeError("下载生成图片失败")
+                        
+                        image_data = await img_res.read()
+                        image = Image.open(io.BytesIO(image_data))
+                        
+                        logger.info("SiliconFlowGenerator", "图像生成成功")
+                        return image
+                        
+        except Exception as e:
+            logger.error("SiliconFlowGenerator", f"生成失败: {e}")
+            raise
 # ============================================================
 # 占位图生成器（用于测试/演示）
 # ============================================================
@@ -469,17 +539,25 @@ class ComicGenerator:
     3. 拼接为长图
     """
     
-    def __init__(self, use_placeholder: bool = False):
+    def __init__(self, use_placeholder: bool = False, generator_type: str = "siliconflow"):
         """
         Args:
-            use_placeholder: 是否使用占位图（无 GPU 时）
+            use_placeholder: 兼容旧参数，如果要用占位图传 True
+            generator_type: 生成器类型 ("siliconflow", "flux_local", "placeholder")
         """
         self._use_placeholder = use_placeholder
         
         if use_placeholder:
-            self._image_generator = PlaceholderImageGenerator()
-        else:
+            generator_type = "placeholder"
+            
+        logger.info("ComicGenerator", f"初始化漫画生成器: {generator_type}")
+        
+        if generator_type == "siliconflow":
+            self._image_generator = SiliconFlowGenerator()
+        elif generator_type == "flux_local":
             self._image_generator = FluxImageGenerator()
+        else:
+            self._image_generator = PlaceholderImageGenerator()
         
         self._bubble_synthesizer = BubbleSynthesizer()
     
@@ -505,7 +583,11 @@ class ComicGenerator:
         logger.info("ComicGenerator", f"开始生成漫画: {topic}")
         
         # 输出目录
-        output_dir = get_output_dir(slugify(topic), "comic")
+        slug = slugify(topic)
+        if task_id:
+            slug = f"{slug}_{task_id}"
+            
+        output_dir = get_output_dir(slug, "comic")
         
         panel_images: List[Image.Image] = []
         panel_paths: List[Path] = []
@@ -593,29 +675,55 @@ class ComicGenerator:
         return long_image_path, panel_paths
     
     def _build_prompt(self, panel: ComicPanel, style: str) -> str:
-        """构建完整的图像生成提示词"""
-        # 基础提示词
+        """构建商业级图像生成提示词"""
+        # 1. 基础描述
         base_prompt = panel.prompt
         
-        # 添加风格
-        if style:
-            base_prompt = f"{base_prompt}, {style}"
+        # 2. 视觉风格增强
+        # 如果 plan 中没有指定详细风格，使用默认的高质量电影风格
+        style_prompt = style if style else "cinematic movie scene, masterpiece"
         
-        # 添加质量标签
-        quality_tags = "high quality, detailed, professional illustration"
+        # 3. 商业级质量修饰词 (Magic Words for Flux)
+        quality_boosters = [
+            "award winning cinematography",
+            "8k resolution",
+            "highly detailed",
+            "photorealistic",
+            "dramatic lighting",
+            "volumetric fog",
+            "depth of field",
+            "imax quality",
+            "film grain"
+        ]
         
-        # 添加情绪相关的光影
+        # 4. 情绪光影增强
         emotion_lighting = {
-            "happy": "warm lighting, bright colors",
-            "sad": "soft lighting, muted colors, melancholic atmosphere",
-            "angry": "dramatic lighting, high contrast, intense colors",
-            "surprised": "dynamic lighting, vibrant colors",
-            "excited": "energetic lighting, vivid colors",
-            "neutral": "balanced lighting, natural colors"
+            "happy": "golden hour lighting, warm atmosphere, vibrant colors, soft shadows",
+            "sad": "blue hour, rain, cold color palette, melancholic atmosphere, cinematic moody lighting",
+            "angry": "high contrast, dramatic shadows, red and black tones, intense atmosphere",
+            "surprised": "dynamic angle, dutch angle, shock zoom effect, expressive lighting",
+            "excited": "bright studio lighting, high saturation, dynamic motion blur",
+            "neutral": "studio soft lighting, neutral color grading, shallow depth of field",
+            "fear": "low key lighting, chiaroscuro, mysterious atmosphere, dark shadows"
         }
-        lighting = emotion_lighting.get(panel.emotion, emotion_lighting["neutral"])
+        lighting = emotion_lighting.get(panel.emotion, "cinematic lighting")
         
-        return f"{base_prompt}, {lighting}, {quality_tags}"
+        # 5. 镜头语言 (根据描述推断或随机增加变化)
+        camera_angles = [
+            "wide angle shot", 
+            "close up shot", 
+            "over the shoulder shot",
+            "low angle shot"
+        ]
+        # 简单的随机镜头逻辑，实际可以用 LLM 规划
+        import random
+        camera = random.choice(camera_angles)
+        
+        # 组装最终 Prompt
+        # 结构: [主语描述], [风格], [环境/光影], [镜头], [质量修饰]
+        final_prompt = f"{base_prompt}, {style_prompt}, {lighting}, {camera}, {', '.join(quality_boosters)}"
+        
+        return final_prompt
     
     def _get_bubble_position(self, emotion: str, panel_index: int) -> str:
         """根据情绪和位置决定气泡位置"""
@@ -676,15 +784,18 @@ class ComicGenerator:
 # ============================================================
 # 全局实例
 # ============================================================
-comic_generator = ComicGenerator(use_placeholder=True)  # 默认使用占位图
+# ============================================================
+# 全局实例
+# ============================================================
+comic_generator = ComicGenerator(use_placeholder=False, generator_type="siliconflow")
 
 
-def get_comic_generator(use_placeholder: bool = None) -> ComicGenerator:
+def get_comic_generator(use_placeholder: bool = None, generator_type: str = "siliconflow") -> ComicGenerator:
     """获取漫画生成器实例"""
     global comic_generator
     
-    if use_placeholder is not None:
-        comic_generator = ComicGenerator(use_placeholder=use_placeholder)
+    if use_placeholder is not None or generator_type:
+        comic_generator = ComicGenerator(use_placeholder=use_placeholder or False, generator_type=generator_type)
     
     return comic_generator
 
@@ -695,8 +806,9 @@ def get_comic_generator(use_placeholder: bool = None) -> ComicGenerator:
 async def generate_comic(
     plan: CoordinatorOutput,
     task_id: Optional[str] = None,
-    use_placeholder: bool = True
+    use_placeholder: bool = False  # 修改默认值为 False
 ) -> Tuple[Path, List[Path]]:
     """生成漫画长图"""
+    # 强制不使用占位符，除非显式指定
     generator = get_comic_generator(use_placeholder)
     return await generator.generate(plan, task_id)

@@ -14,6 +14,23 @@ import json
 # 路径配置
 # ============================================================
 PROJECT_ROOT = Path(__file__).parent.parent.parent
+
+# ============================================================
+# 提前加载 .env 文件（确保在 ModelConfig 初始化之前）
+# ============================================================
+def _load_env_early():
+    """提前加载环境变量"""
+    env_file = PROJECT_ROOT / ".env"
+    if env_file.exists():
+        with open(env_file) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith('#') and '=' in line:
+                    key, value = line.split('=', 1)
+                    # 使用 setdefault 避免覆盖已有环境变量
+                    os.environ.setdefault(key.strip(), value.strip())
+
+_load_env_early()
 BACKEND_ROOT = PROJECT_ROOT / "backend"
 OUTPUTS_ROOT = PROJECT_ROOT / "outputs"
 WEB_ROOT = PROJECT_ROOT / "web"
@@ -69,8 +86,8 @@ class ModelConfig:
     deepseek_base_url: str = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
 
     # Gemini API
-    gemini_model: str = "gemini-1.5-flash"
-    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    gemini_model: str = os.environ.get("GEMINI_MODEL", "gemini-1.5-flash")
+    gemini_base_url: str = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
 
 
 @dataclass  
@@ -110,6 +127,17 @@ class APIConfig:
     max_concurrent_tasks: int = 2
     task_timeout: int = 600  # 10分钟超时
 
+@dataclass
+class StorageConfig:
+    """存储配置 (Hugging Face)"""
+    hf_token: str = os.environ.get("HF_TOKEN", "")
+    hf_repo_id: str = os.environ.get("HF_REPO_ID", "media-empire-assets")  # 例如: username/dataset-name
+    
+    @property
+    def is_configured(self) -> bool:
+        """检查配置是否完整"""
+        return bool(self.hf_token)
+
 
 # ============================================================
 # 全局配置实例
@@ -118,6 +146,7 @@ HARDWARE = HardwareConfig()
 MODELS = ModelConfig()
 GENERATION = GenerationConfig()
 API = APIConfig()
+STORAGE = StorageConfig()
 
 
 # ============================================================
@@ -186,3 +215,8 @@ def get_openai_api_key() -> Optional[str]:
 def get_gemini_api_key() -> Optional[str]:
     """获取 Gemini API Key"""
     return os.environ.get("GEMINI_API_KEY")
+
+
+def get_dashscope_api_key() -> Optional[str]:
+    """获取 Aliyun DashScope API Key"""
+    return os.environ.get("DASHSCOPE_API_KEY")
